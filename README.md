@@ -13,7 +13,7 @@ Pkg.add("PiecewiseLinearApprox")
 Use
 ---
 
-The package performs piecewise linear interpolation over an arbitrary number of dimensions.  There are only two functions that need mentioning.  The first function computes a set of nodes spaced uniformly over a specified domain for a variable.
+The package performs piecewise linear interpolation over an arbitrary number of dimensions.  There are three functions that need mentioning.  The first function computes a set of nodes spaced uniformly over a specified domain for a variable.
 
 ```julia
 nodes = piecewise_linear_nodes(n,domain)
@@ -29,7 +29,17 @@ y_hat = piecewise_linear_evaluate(y,nodes,point)
 
 where `y` is a multidimensional array, `nodes` is a tuple of 1D-arrays or an array of 1D-arrays, and `point` is a 1D array.
 
-If `point` resides outside the domain in any dimension, then linear extrapolation in that dimension is performed.
+If `point` resides outside the domain in any dimension, then linear extrapolation in that dimension is performed.  Calling `piecewise_linear_evaluate(y,nodes)` without a point returns a function that evaluates the approximation at any point.
+
+The partial derivative of the approximation with respect to the variable in dimension `pos` is computed with
+
+```julia
+y_deriv = piecewise_linear_derivative(y,nodes,point,pos)
+```
+
+Within each cell the approximation is linear in each variable, so the derivative is the exact slope of the approximation across the cell that contains `point`.
+
+Evaluation and differentiation do not allocate memory.
 
 Related packages
 ----------------

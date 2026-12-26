@@ -51,28 +51,6 @@ function bracket_nodes(x::AbstractVector{T}, point::R) where {T<:AbstractFloat, 
 
 end
 
-function bracket_nodes(x::Union{NTuple{d,Array{T,1}},Array{Array{T,1},1}},point::AbstractVector{R}) where {T <: AbstractFloat, R <: Number, d}
-
-  bracketing_nodes = Array{Int64,2}(undef,2,length(point))
-
-  @inbounds for i in eachindex(point)
-    bracketing_nodes[:,i] .= bracket_nodes(x[i],point[i])
-  end
-
-  return bracketing_nodes
-
-end
-
-function piecewise_linear_weight(x::AbstractVector{T},point::R) where {T<:AbstractFloat,R<:Number}
-
-    bracketing_nodes = bracket_nodes(x,point)
-
-    weight = (point-x[bracketing_nodes[1]])/(x[bracketing_nodes[2]]-x[bracketing_nodes[1]])
-
-    return weight
-
-end
-
 function piecewise_linear_weight(x::AbstractVector{T}, point::R, brackets::Union{AbstractVector{S},NTuple{2,S}}) where {T <: AbstractFloat, R <: Number, S <: Integer}
 
     w = (point - x[brackets[1]]) / (x[brackets[2]] - x[brackets[1]])
@@ -81,52 +59,129 @@ function piecewise_linear_weight(x::AbstractVector{T}, point::R, brackets::Union
 
 end
 
-function piecewise_linear_weights(x::Union{NTuple{d,Array{T,1}},Array{Array{T,1},1}},point::AbstractVector{R}) where {T <: AbstractFloat, R <: Number, d}
+# The functions below evaluate the interpolant without allocating.  The brackets and weights are
+# held in tuples, and the interpolant is reduced over the corners of the cell from the last
+# dimension to the first, the order used by earlier versions, which held them in arrays, so the
+# results are unchanged
 
-    weights = Array{R,1}(undef,length(point))
+function check_grid(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}}) where {T <: AbstractFloat, N}
 
-    @inbounds for i in eachindex(point)
-        weights[i] = piecewise_linear_weight(x[i],point[i])
-    end
-
-    return weights
-
-end
-
-function piecewise_linear_weights(x::Union{NTuple{d,Array{T,1}},Array{Array{T,1},1}},point::AbstractVector{R},brackets::AbstractMatrix{S}) where {T <: AbstractFloat, R <: Number, S <: Integer, d}
-
-    weights = Array{R,1}(undef,length(point))
-
-    @inbounds for i in eachindex(point)
-        weights[i] = piecewise_linear_weight(x[i],point[i],brackets[:,i])
-    end
-
-    return weights
-
-end
-
-function select_bracketing_nodes(bounds::Array{S,2}) where {S <: Integer}
-
-  d = size(bounds,2)
-
-  bracketing_grid_points = Array{S,2}(undef,2^d,d)
-
-  @inbounds for i = 1:d
-    @views bracketing_grid_points[:,i] .= repeat(repeat(bounds[:,i],inner = 2^(d-i)),outer = 2^(i-1))
+  length(x) == N || error("There are $(length(x)) node vectors for a $N-dimensional array of function values.")
+  @inbounds for i = 1:N
+    size(y,i) == length(x[i]) || error("Dimension $i of the function values has length $(size(y,i)) but there are $(length(x[i])) nodes.")
   end
 
-  return bracketing_grid_points
+  return nothing
 
 end
 
-function select_relevant_data(y::AbstractArray{T,d}, bracketing_grid_points::Array{S,2}) where {T <: AbstractFloat, S<: Integer, d}
+function integral_scale(integrals::T,i::S) where {T <: AbstractFloat, S <: Integer}
 
-    data = Vector{T}(undef, 2^d)
-    @inbounds for i in eachindex(data)
-        data[i] = y[CartesianIndex(ntuple(j -> bracketing_grid_points[i,j], d))]
-    end
+  return integrals
 
-    return data
+end
+
+function integral_scale(integrals::Array{T,1},i::S) where {T <: AbstractFloat, S <: Integer}
+
+  return integrals[i]
+
+end
+
+function replace_index(index::NTuple{N,S},pos::S,value::S,i::S) where {S <: Integer, N}
+
+  if i == pos
+    return value
+  else
+    return index[i]
+  end
+
+end
+
+function replace_index(index::NTuple{N,S},pos::S,value::S) where {S <: Integer, N}
+
+  # The index with element 'pos' replaced by 'value'
+
+  return ntuple(i -> replace_index(index,pos,value,i),Val(N))
+
+end
+
+function interpolate_cell(y::AbstractArray{T,N},brackets::NTuple{N,Tuple{Int,Int}},w::NTuple{N,R},index::NTuple{N,Int},::Val{0}) where {T <: AbstractFloat, R <: Number, N}
+
+  # Every dimension is indexed: the value at a corner of the cell
+
+  return y[index...]
+
+end
+
+function interpolate_cell(y::AbstractArray{T,N},brackets::NTuple{N,Tuple{Int,Int}},w::NTuple{N,R},index::NTuple{N,Int},::Val{K}) where {T <: AbstractFloat, R <: Number, N, K}
+
+  # The interpolant along dimension i, between its values at the lower and upper nodes, which
+  # interpolate over the K-1 dimensions that follow.  K counts down by one in each call, so the
+  # recursion is resolved when the function is compiled
+
+  i = N - K + 1
+
+  y_lower = interpolate_cell(y,brackets,w,replace_index(index,i,brackets[i][1]),Val(K-1))
+  y_upper = interpolate_cell(y,brackets,w,replace_index(index,i,brackets[i][2]),Val(K-1))
+
+  return convert(R,y_lower + w[i]*(y_upper - y_lower))
+
+end
+
+function interpolate_cell(y::AbstractArray{T,N},brackets::NTuple{N,Tuple{Int,Int}},w::NTuple{N,R},index::NTuple{N,Int},pos::S,node::Int,::Val{0}) where {T <: AbstractFloat, R <: Number, N, S <: Integer}
+
+  return y[index...]
+
+end
+
+function interpolate_cell(y::AbstractArray{T,N},brackets::NTuple{N,Tuple{Int,Int}},w::NTuple{N,R},index::NTuple{N,Int},pos::S,node::Int,::Val{K}) where {T <: AbstractFloat, R <: Number, N, S <: Integer, K}
+
+  # As above, but with dimension 'pos' held at node 'node' rather than interpolated, which gives the
+  # interpolant on a face of the cell
+
+  i = N - K + 1
+
+  if i == pos
+    return convert(R,interpolate_cell(y,brackets,w,replace_index(index,i,node),pos,node,Val(K-1)))
+  else
+    y_lower = interpolate_cell(y,brackets,w,replace_index(index,i,brackets[i][1]),pos,node,Val(K-1))
+    y_upper = interpolate_cell(y,brackets,w,replace_index(index,i,brackets[i][2]),pos,node,Val(K-1))
+    return convert(R,y_lower + w[i]*(y_upper - y_lower))
+  end
+
+end
+
+function cell_slope(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}},brackets::NTuple{N,Tuple{Int,Int}},w::NTuple{N,R},pos::S) where {T <: AbstractFloat, R <: Number, N, S <: Integer}
+
+  # The slope of the interpolant across the cell in dimension 'pos': the difference between its
+  # values on the cell's upper and lower faces in that dimension, divided by the node spacing.  The
+  # brackets are found once, and each face reads half of the cell's corners
+
+  lower, upper = brackets[pos]
+  index = ntuple(i -> 1,Val(N))
+
+  y_upper = interpolate_cell(y,brackets,w,index,pos,upper,Val(N))
+  y_lower = interpolate_cell(y,brackets,w,index,pos,lower,Val(N))
+
+  return (y_upper - y_lower)/(x[pos][upper] - x[pos][lower])
+
+end
+
+function cell_evaluate(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}},point::Union{AbstractArray{R,1},NTuple{N,R}}) where {T <: AbstractFloat, R <: Number, N}
+
+  brackets = ntuple(i -> bracket_nodes(x[i],point[i]),Val(N))
+  w        = ntuple(i -> convert(R,piecewise_linear_weight(x[i],point[i],brackets[i])),Val(N))
+
+  return interpolate_cell(y,brackets,w,ntuple(i -> 1,Val(N)),Val(N))
+
+end
+
+function cell_evaluate(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}},point::Union{AbstractArray{R,1},NTuple{N,R}},integrals::Union{T,Array{T,1}}) where {T <: AbstractFloat, R <: Number, N}
+
+  brackets = ntuple(i -> bracket_nodes(x[i],point[i]),Val(N))
+  w        = ntuple(i -> convert(R,convert(R,piecewise_linear_weight(x[i],point[i],brackets[i]))*integral_scale(integrals,i)),Val(N))
+
+  return interpolate_cell(y,brackets,w,ntuple(i -> 1,Val(N)),Val(N))
 
 end
 
@@ -168,39 +223,19 @@ f(0.3)                                  # same result via closure
 """
 function piecewise_linear_evaluate(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}},point::Union{R,AbstractArray{R,1}}) where {T <: AbstractFloat, R <: Number, N}
 
-  length(x) == N || error("There are $(length(x)) node vectors for a $N-dimensional array of function values.")
-  @inbounds for i = 1:N
-    size(y,i) == length(x[i]) || error("Dimension $i of the function values has length $(size(y,i)) but there are $(length(x[i])) nodes.")
-  end
+  check_grid(y,x)
 
-  b = bracket_nodes(x,point)
-  w = piecewise_linear_weights(x,point,b)
-
-  d = size(b,2)
-
-  relevant_points = select_bracketing_nodes(b)
-  data = select_relevant_data(y,relevant_points)
-
-  for j = d:-1:1
-
-    new_data = zeros(R,div(length(data),2))
-    for i in eachindex(new_data)
-      new_data[i] = data[2*(i-1)+1] + w[j]*(data[2*i]-data[2*(i-1)+1])
-    end
-
-    data = new_data   # new_data is freshly allocated each pass; the copy was redundant
-
-  end
-
-  return data[1]
+  return cell_evaluate(y,x,point)
 
 end
 
 function piecewise_linear_evaluate(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}}) where {T <: AbstractFloat, N}
 
+  check_grid(y,x) # Checked once, when the closure is made, rather than at each evaluation
+
   function approximating_function(point::Union{R,Array{R,1}}) where {R<:Number}
 
-    return piecewise_linear_evaluate(y,x,point)
+    return cell_evaluate(y,x,point)
 
   end
 
@@ -212,27 +247,7 @@ function piecewise_linear_evaluate(y::AbstractArray{T,N},x::Union{NTuple{N,Array
 
   # This function is only needed to facilitate compatibility with SolveDSGE
 
-  b = bracket_nodes(x,point)
-  w = piecewise_linear_weights(x,point,b)
-  w .= w.*integrals
-
-  d = size(b,2)
-
-  relevant_points = select_bracketing_nodes(b)
-  data = select_relevant_data(y,relevant_points)
-
-  for j = d:-1:1
-
-    new_data = zeros(R,div(length(data),2))
-    for i in eachindex(new_data)
-      new_data[i] = data[2*(i-1)+1] + w[j]*(data[2*i]-data[2*(i-1)+1])
-    end
-
-    data = new_data
-
-  end
-
-  return data[1]
+  return cell_evaluate(y,x,point,integrals)
 
 end
 
@@ -263,7 +278,66 @@ end
 
 # Function to transform from one uniform grid to another
 
+function reshaped_size(z::AbstractArray{T,N},m::S,d::S,i::S) where {T <: AbstractFloat, S <: Integer, N}
+
+  if i == d
+    return m
+  else
+    return size(z,i)
+  end
+
+end
+
+function reshape_dimension(z::AbstractArray{T,N},old_nodes::Array{T,1},new_nodes::Array{T,1},d::S) where {T <: AbstractFloat, S <: Integer, N}
+
+  # Interpolates z along dimension d, from old_nodes to new_nodes.  The arrays are viewed as
+  # (before, d, after) blocks, where 'before' and 'after' combine the dimensions on either side of d,
+  # and the loops run in memory order
+
+  m      = length(new_nodes)
+  before = 1
+  for i = 1:d-1
+    before *= size(z,i)
+  end
+  after = 1
+  for i = d+1:N
+    after *= size(z,i)
+  end
+
+  lower = Array{Int,1}(undef,m)
+  upper = Array{Int,1}(undef,m)
+  w     = Array{T,1}(undef,m)
+  for j = 1:m
+    brackets = bracket_nodes(old_nodes,new_nodes[j])
+    lower[j] = brackets[1]
+    upper[j] = brackets[2]
+    w[j]     = piecewise_linear_weight(old_nodes,new_nodes[j],brackets)
+  end
+
+  z_new = Array{T,N}(undef,ntuple(i -> reshaped_size(z,m,d,i),Val(N)))
+
+  z_block     = reshape(z,before,size(z,d),after)
+  z_new_block = reshape(z_new,before,m,after)
+
+  @inbounds for c = 1:after
+    for j = 1:m
+      for a = 1:before
+        z_lower = z_block[a,lower[j],c]
+        z_new_block[a,j,c] = z_lower + w[j]*(z_block[a,upper[j],c] - z_lower)
+      end
+    end
+  end
+
+  return z_new
+
+end
+
 function grid_reshape(f::AbstractArray{T,N},grid::NTuple{N,Array{T,1}}) where {T <: AbstractFloat, N}
+
+  # The new grid is a tensor product, so the multilinear interpolant can be applied one dimension
+  # at a time, at a cost of about 2N operations per new node rather than 2^N.  The dimensions are
+  # taken from the last to the first, the order in which interpolate_cell reduces them, so the
+  # result equals evaluating the interpolant at each new node
 
   #1. Construct the old grid
 
@@ -272,18 +346,11 @@ function grid_reshape(f::AbstractArray{T,N},grid::NTuple{N,Array{T,1}}) where {T
     old_grid[i] = piecewise_linear_nodes(size(f,i),[grid[i][end],grid[i][1]])
   end
 
-  #2. Initialize the new y
+  #2. Interpolate along each dimension in turn
 
-  y = Array{T,N}(undef,tuple(length.(grid)...))
-
-  #3. Interpolate to fill y
-
-  point = Array{T,1}(undef,N)
-  @inbounds for i in CartesianIndices(y)
-    for j = 1:N
-      point[j] = grid[j][i[j]]
-    end
-    y[i] = piecewise_linear_evaluate(f,old_grid,point)
+  y = f
+  for d = N:-1:1
+    y = reshape_dimension(y,old_grid[d],grid[d],d)
   end
 
   return y
@@ -294,7 +361,7 @@ end
 piecewise_linear_derivative(y, x, point, pos)
 
 Compute the partial derivative of a piecewise linear interpolant with respect
-to dimension `pos` at `point` using a central finite difference.
+to dimension `pos` at `point`.
 
 The interpolant is linear in each coordinate inside a cell, so the partial
 derivative is obtained EXACTLY as the slope across the bracketing cell in
@@ -313,7 +380,7 @@ defined; the slope of the cell to the right is returned.
 - `pos::Integer`: index of the dimension to differentiate with respect to.
 
 # Returns
-The scalar finite-difference approximation of the partial derivative.
+The scalar partial derivative.
 
 # Examples
 ```julia
@@ -325,18 +392,12 @@ piecewise_linear_derivative(y, [x1, x2], [0.5, 0.5], 1)  # ∂/∂x₁
 """
 function piecewise_linear_derivative(y::AbstractArray{T,N},x::Union{NTuple{N,Array{T,1}},Array{Array{T,1},1}},point::Union{R,AbstractArray{R,1}},pos::S) where {S <: Integer, T <: AbstractFloat, R <: Number, N}
 
-  lower, upper = bracket_nodes(x[pos],point[pos])
+  check_grid(y,x)
 
-  point_upper = copy(point)
-  point_lower = copy(point)
+  brackets = ntuple(i -> bracket_nodes(x[i],point[i]),Val(N))
+  w        = ntuple(i -> convert(R,piecewise_linear_weight(x[i],point[i],brackets[i])),Val(N))
 
-  point_upper[pos] = x[pos][upper]
-  point_lower[pos] = x[pos][lower]
-
-  y_estimate_upper = piecewise_linear_evaluate(y,x,point_upper)
-  y_estimate_lower = piecewise_linear_evaluate(y,x,point_lower)
-
-  deriv = (y_estimate_upper - y_estimate_lower)/(x[pos][upper] - x[pos][lower])
+  deriv = cell_slope(y,x,brackets,w,pos)
 
   return deriv
 
@@ -346,18 +407,10 @@ function piecewise_linear_derivative(y::AbstractArray{T,N},x::Union{NTuple{N,Arr
 
   # This function is only needed to facilitate compatibility with SolveDSGE
 
-  lower, upper = bracket_nodes(x[pos],point[pos])
+  brackets = ntuple(i -> bracket_nodes(x[i],point[i]),Val(N))
+  w        = ntuple(i -> convert(R,convert(R,piecewise_linear_weight(x[i],point[i],brackets[i]))*integral_scale(integrals,i)),Val(N))
 
-  point_upper = copy(point)
-  point_lower = copy(point)
-
-  point_upper[pos] = x[pos][upper]
-  point_lower[pos] = x[pos][lower]
-
-  y_estimate_upper = piecewise_linear_evaluate(y,x,point_upper,integrals)
-  y_estimate_lower = piecewise_linear_evaluate(y,x,point_lower,integrals)
-
-  deriv = (y_estimate_upper - y_estimate_lower)/(x[pos][upper] - x[pos][lower])
+  deriv = cell_slope(y,x,brackets,w,pos)
 
   return deriv
 
